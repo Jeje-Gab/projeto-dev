@@ -1,0 +1,134 @@
+version: "3.9"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: postgres         # <- banco que você usa
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: "1212"     # <- sua senha
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./backend/migrations:/docker-entrypoint-initdb.d
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "redis123"]  # <- senha
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "redis123", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: minio
+      MINIO_ROOT_PASSWORD: minio123
+    ports: ["9000:9000", "9001:9001"]
+    volumes:
+      - minio:/data
+
+  # cria bucket "declaracoes" e deixa leitura pública (download)
+  minio-setup:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_started
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 minio minio123 &&
+      mc mb -p local/declaracoes || true &&
+      mc anonymous set download local/declaracoes || true &&
+      sleep 1
+      "
+
+  # API (Echo) – build do backend
+  api:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    environment:
+      APP_ENV: dev
+      PORT: "8080"
+      # DB → usa o host "postgres" da compose network
+      DB_DSN: postgres://postgres:1212@postgres:5432/postgres?sslmode=disable
+      # Redis
+      REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: redis123
+      # JWT
+      JWT_SECRET: super-secret-mude-isto
+      # S3 (MinIO)
+      S3_ENDPOINT: http://minio:9000
+      S3_REGION: us-east-1
+      S3_ACCESS_KEY: minio
+      S3_SECRET_KEY: minio123
+      S3_BUCKET: declaracoes
+      S3_USE_SSL: "false"
+    ports: ["8080:8080"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+      minio-setup:
+        condition: service_completed_successfully
+
+  # Worker – mesmo build do backend, só muda o comando
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["/app/worker"]
+    environment:
+      # DB
+      DB_DSN: postgres://postgres:1212@postgres:5432/postgres?sslmode=disable
+      # Redis (com senha)
+      REDIS_ADDR: redis:6379
+      REDIS_PASSWORD: redis123
+      # S3
+      S3_ENDPOINT: http://minio:9000
+      S3_REGION: us-east-1
+      S3_ACCESS_KEY: minio
+      S3_SECRET_KEY: minio123
+      S3_BUCKET: declaracoes
+      S3_USE_SSL: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+      minio-setup:
+        condition: service_completed_successfully
+
+  # Frontend (Vite dev server)
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports: ["5173:5173"]
+    environment:
+      # O browser acessa a API via host/local – mantém localhost
+      VITE_API_URL: http://localhost:8080
+    depends_on:
+      - api
+    # dev experience: monte o código para hot reload
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+
+volumes:
+  pgdata:
+  minio:
